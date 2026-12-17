@@ -47,7 +47,17 @@ struct Clip {
     speed: f64,
     #[serde(default)]
     gain: f64,
+    /// Camada de ajuste (motor 0.9.0): sem arquivo; cor, look, efeitos e movimento valem para
+    /// tudo o que está nas trilhas de baixo durante o clipe.
+    #[serde(default)]
+    adjustment: bool,
+    /// Quadro congelado (motor 0.9.0): segundo do arquivo mostrado durante todo o clipe, sem som.
+    /// O clipe usa `in`/`out` só para a duração (como imagem).
+    #[serde(default)]
+    freeze: Option<f64>,
 }
+/// Duração do item de camada de ajuste do projeto (o limite da linha do tempo).
+const ADJUSTMENT_SECONDS: f64 = 3600.0;
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct TransitionInput {
@@ -67,6 +77,15 @@ struct Input {
 }
 fn normal_speed() -> f64 {
     1.0
+}
+/// Trilhas aceitas: V1 e V2 (imagem) e A1 a A10 (som). A3 a A10 formam o grupo de efeitos sonoros.
+pub const TRACKS: [&str; 12] = ["V1", "V2", "A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8", "A9", "A10"];
+/// Trilhas de áudio próprias (A1 a A10).
+pub const AUDIO_TRACKS: usize = 10;
+/// Posição da trilha no seu grupo: V1/A1 = 0, V2/A2 = 1, A3 = 2 ... A10 = 9.
+/// Áudio do engine: 0 e 1 são o som dos vídeos de V1 e V2; A1 a A10 ficam em 2 a 11.
+fn slot(track: &str) -> usize {
+    track[1..].parse::<usize>().map_or(0, |n| n.saturating_sub(1))
 }
 fn duration(c: &Clip) -> Tick {
     Tick(((Tick::from_seconds_f64(c.out) - Tick::from_seconds_f64(c.source_in)).0 as f64 / c.speed).round() as i64)
@@ -90,6 +109,8 @@ pub struct Timeline {
     media: HashMap<String, Media>,
     lut_cache: crate::color::LutCache,
     color_effects: HashMap<String, Vec<filmcraft_project::EffectInstance>>,
+    /// Item de camada de ajuste do projeto, criado quando o primeiro clipe de ajuste aparece.
+    adjustment: Option<ItemId>,
 }
 
 fn invalid(id: &str, reason: &str) -> Error {
@@ -155,6 +176,21 @@ impl Timeline {
             if c.id.trim().is_empty() || !ids.insert(c.id.clone()) {
                 return Err(invalid(&c.id, "id vazio ou repetido."));
             }
+            if c.adjustment
+                && (!c.track.starts_with('V')
+                    || !c.media.is_empty()
+                    || c.audio_only
+                    || !c.audio_effects.is_empty()
+                    || c.crossfade_in.is_some()
+                    || c.out > ADJUSTMENT_SECONDS)
+            {
+                return Err(invalid(&c.id, "camada de ajuste só em V1/V2, sem arquivo, sem áudio e até 1 hora."));
+            }
+            if let Some(f) = c.freeze
+                && (!c.track.starts_with('V') || c.adjustment || c.audio_only || !f.is_finite() || f < 0.0 || c.out > ADJUSTMENT_SECONDS)
+            {
+                return Err(invalid(&c.id, "quadro congelado só em V1/V2, com um tempo válido do arquivo."));
+            }
             let duration = (c.out - c.source_in) / c.speed;
             if ![c.start, c.source_in, c.out, c.volume, c.fade_in, c.fade_out, c.gain].iter().all(|n| n.is_finite())
                 || !(-24.0..=24.0).contains(&c.gain)
@@ -172,7 +208,7 @@ impl Timeline {
                 || c.fade_in > duration
                 || c.fade_out > duration
                 || Tick::from_seconds_f64(c.out) <= Tick::from_seconds_f64(c.source_in)
-                || !["V1", "V2", "A1", "A2"].contains(&c.track.as_str())
+                || !TRACKS.contains(&c.track.as_str())
             {
                 return Err(invalid(&c.id, "trilha, tempos, volume ou fades fora do intervalo."));
             }
@@ -241,7 +277,7 @@ impl Timeline {
         let mut media = if reset { HashMap::new() } else { self.media.clone() };
         let mut checked = HashSet::new();
         let mut refreshed = HashSet::new();
-        for c in &clips {
+        for c in clips.iter().filter(|c| !c.adjustment) {
             if checked.insert(c.media.clone()) {
                 if c.media.contains("://") || c.media.starts_with(r"\\") || c.media.starts_with("//") {
                     return Err(invalid(&c.id, "selecione um arquivo local."));
@@ -273,7 +309,8 @@ impl Timeline {
             }
             if (!c.audio_only && c.track.starts_with('V') != info.has_video())
                 || (image && c.source_in != 0.0)
-                || (!image && Tick::from_seconds_f64(c.out) > info.duration)
+                || (!image && c.freeze.is_none() && Tick::from_seconds_f64(c.out) > info.duration)
+                || c.freeze.is_some_and(|f| !info.has_video() || Tick::from_seconds_f64(f) >= info.duration)
             {
                 return Err(invalid(&c.id, "tipo incompatível com a trilha ou trecho além da duração da mídia."));
             }
@@ -291,8 +328,14 @@ impl Timeline {
         }
         if reset {
             let (w, h) = if input.format == "vertical" { (1080, 1920) } else { (1920, 1080) };
-            work.execute("file.newSequence", json!({"name":"Linha do tempo","width":w,"height":h,"fps":input.fps,"video":2,"audio":4}))
+            work.execute("file.newSequence", json!({"name":"Linha do tempo","width":w,"height":h,"fps":input.fps,"video":2,"audio":2 + AUDIO_TRACKS}))
                 .map_err(engine_error)?;
+        }
+        // A camada de ajuste usa um único item do projeto (refeito quando a sessão recomeça).
+        let mut adjustment = if reset { None } else { self.adjustment };
+        if adjustment.is_none() && clips.iter().any(|c| c.adjustment) {
+            let created = work.execute("file.newAdjustmentLayer", json!({"seconds": ADJUSTMENT_SECONDS})).map_err(engine_error)?;
+            adjustment = created["item"].as_u64().map(ItemId);
         }
         let changed: HashSet<_> = clips
             .iter()
@@ -318,13 +361,18 @@ impl Timeline {
                     let old = if reset { None } else { self.clips.get(&c.id) };
                     let mut clip_ids = Vec::new();
                     let video = c.track.starts_with('V');
-                    let index = usize::from(c.track.ends_with('2'));
+                    let index = slot(&c.track);
                     let id = old.and_then(|(_, ids)| ids.first()).copied().unwrap_or_else(|| ClipId(ctx.alloc()));
-                    let mut item = track_item(c, media[&c.media].item, id);
+                    let source = if c.adjustment { adjustment.expect("item de ajuste criado acima") } else { media[&c.media].item };
+                    let mut item = track_item(c, source, id);
                     let track = if video { seq.video_tracks[index].id } else { seq.audio_tracks[index + 2].id };
                     item.enabled = video || (!c.muted && c.volume > 0.0);
                     clip_ids.push(id);
-                    if video && media[&c.media].info.has_audio() {
+                    if c.freeze.is_some() {
+                        item.frame_hold = c.freeze.map(Tick::from_seconds_f64);
+                    }
+                    // O quadro congelado não tem som.
+                    if video && !c.adjustment && c.freeze.is_none() && media[&c.media].info.has_audio() {
                         let audio_id = old.and_then(|(_, ids)| ids.get(1)).copied().unwrap_or_else(|| ClipId(ctx.alloc()));
                         let mut audio = item.clone();
                         audio.id = audio_id;
@@ -351,7 +399,7 @@ impl Timeline {
                 for pair in clips.windows(2) {
                     let (previous, c) = (&pair[0], &pair[1]);
                     if let Some(seconds) = c.crossfade_in {
-                        let index = usize::from(c.track.ends_with('2')) + 2;
+                        let index = slot(&c.track) + 2;
                         let duration = Tick::from_seconds_f64(seconds);
                         seq.audio_tracks[index].transitions.push(Transition {
                             id: TransitionId(ctx.alloc()),
@@ -365,7 +413,7 @@ impl Timeline {
                         });
                     }
                     let Some(input) = &c.transition_in else { continue };
-                    let index = usize::from(c.track.ends_with('2'));
+                    let index = slot(&c.track);
                     let from = &mapping[&previous.id].1;
                     let to = &mapping[&c.id].1;
                     let duration = Tick::from_seconds_f64(input.duration);
@@ -426,6 +474,7 @@ impl Timeline {
         self.clips = mapping;
         self.media = media;
         self.color_effects = color_effects;
+        self.adjustment = adjustment;
         Ok(reset)
     }
 }
@@ -578,6 +627,103 @@ mod tests {
         timeline.set(&mut s, params).unwrap();
         assert!(crate::mix::Snapshot::new(&s).unwrap().reader(44100)(33075, 100)[0].iter().all(|v| *v == 0.0));
     }
+    /// WAV de teste: formato (1 = PCM, 3 = float), bits, taxa e, se houver, TimeReference do `bext`.
+    fn wav(path: &std::path::Path, tag: u16, bits: u16, rate: u32, seconds: f64, time_reference: Option<u64>) {
+        let frames = (rate as f64 * seconds) as usize;
+        let block = 2 * (bits / 8);
+        let data = vec![0u8; frames * block as usize];
+        let mut chunks = Vec::new();
+        let mut fmt = Vec::new();
+        fmt.extend(tag.to_le_bytes());
+        fmt.extend(2u16.to_le_bytes());
+        fmt.extend(rate.to_le_bytes());
+        fmt.extend((rate * block as u32).to_le_bytes());
+        fmt.extend(block.to_le_bytes());
+        fmt.extend(bits.to_le_bytes());
+        chunks.push((*b"fmt ", fmt));
+        if let Some(tr) = time_reference {
+            let mut bext = vec![0u8; 602];
+            bext[338..346].copy_from_slice(&tr.to_le_bytes());
+            chunks.push((*b"bext", bext));
+        }
+        chunks.push((*b"data", data));
+        let mut body = b"WAVE".to_vec();
+        for (id, c) in chunks {
+            body.extend(id);
+            body.extend((c.len() as u32).to_le_bytes());
+            body.extend(&c);
+        }
+        let mut out = b"RIFF".to_vec();
+        out.extend((body.len() as u32).to_le_bytes());
+        out.extend(body);
+        std::fs::write(path, out).unwrap();
+    }
+    #[test]
+    fn probe_reports_wav_details_and_broadcast_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = session();
+        for (name, tag, bits, rate, format) in [
+            ("pcm16_44k.wav", 1, 16, 44100, "pcm"),
+            ("pcm24_48k.wav", 1, 24, 48000, "pcm"),
+            ("pcm32_48k.wav", 1, 32, 48000, "pcm"),
+            ("float32_44k.wav", 3, 32, 44100, "float"),
+        ] {
+            let path = dir.path().join(name);
+            wav(&path, tag, bits, rate, 1.5, None);
+            let p = path.to_str().unwrap();
+            let info = probe(&s, p).unwrap();
+            let mut result = json!({});
+            crate::motor::add_audio_details(&mut result, &info, p);
+            assert_eq!(result["sampleRate"], rate, "{name}");
+            assert_eq!(result["bitDepth"], bits, "{name}");
+            assert_eq!(result["channels"], 2, "{name}");
+            assert_eq!(result["sampleFormat"], format, "{name}");
+            assert!(result.get("timeReference").is_none(), "{name}: sem bext não há início gravado");
+            assert!((info.duration.seconds() - 1.5).abs() < 1e-6, "{name}: duração preservada");
+        }
+        // Broadcast WAV: 12,5 s em amostras de 48 kHz vira 12,5 s exatos.
+        let path = dir.path().join("bwf.wav");
+        wav(&path, 1, 24, 48000, 1.0, Some(600_000));
+        let p = path.to_str().unwrap();
+        let mut result = json!({});
+        crate::motor::add_audio_details(&mut result, &probe(&s, p).unwrap(), p);
+        assert_eq!(result["timeReference"], 12.5);
+    }
+    #[test]
+    fn third_audio_track_mixes_alongside_a1_and_a2() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("constant.wav");
+        constant_audio(&media);
+        let mut s = session();
+        let mut timeline = Timeline::default();
+        let mut a1 = clip("narracao", &media, "A1", 0.0, 1.0);
+        a1["volume"] = json!(0.2);
+        let mut a3 = clip("efeito", &media, "A3", 0.0, 1.0);
+        a3["volume"] = json!(0.6);
+        timeline.set(&mut s, input(vec![a1.clone(), a3.clone()])).unwrap();
+        let seq = s.active_sequence().unwrap();
+        assert_eq!(seq.audio_tracks.len(), 12);
+        assert_eq!(seq.audio_tracks[4].items.len(), 1, "A3 fica na quinta trilha de áudio do engine");
+        assert_eq!(seq.audio_tracks[2].items.len(), 1);
+        let mixed = crate::mix::Snapshot::new(&s).unwrap().reader(48000)(24000, 1)[0][0] as f64;
+        assert!((mixed - 0.25 * (0.2 + 0.6)).abs() < 0.00001, "A1 e A3 somados: {mixed}");
+        // A última faixa do grupo (A10) também mistura.
+        let mut a10 = a3.clone();
+        a10["id"] = json!("ultimo");
+        a10["track"] = json!("A10");
+        timeline.set(&mut s, input(vec![a1.clone(), a3.clone(), a10])).unwrap();
+        assert_eq!(s.active_sequence().unwrap().audio_tracks[11].items.len(), 1);
+        let mixed = crate::mix::Snapshot::new(&s).unwrap().reader(48000)(24000, 1)[0][0] as f64;
+        assert!((mixed - 0.25 * (0.2 + 0.6 + 0.6)).abs() < 0.00001, "A1, A3 e A10 somados: {mixed}");
+        let mut a11 = a3.clone();
+        a11["track"] = json!("A11");
+        assert!(timeline.set(&mut s, input(vec![a11])).is_err(), "A11 não existe");
+        // Sobreposição na própria A3 continua recusada.
+        let mut other = a3.clone();
+        other["id"] = json!("outro");
+        other["start"] = json!(0.5);
+        assert!(timeline.set(&mut s, input(vec![a1, a3, other])).is_err());
+    }
     #[test]
     fn cuts_declick_and_overlapping_fades_are_sample_accurate() {
         let dir = tempfile::tempdir().unwrap();
@@ -696,6 +842,65 @@ mod tests {
         timeline.set(&mut s, input(vec![])).unwrap();
         assert_eq!(s.active_sequence().unwrap().duration(), Tick::ZERO);
         assert!(render(&s, 0.0).chunks_exact(4).all(|p| p[..3] == [0, 0, 0]));
+    }
+    #[test]
+    fn adjustment_layer_applies_effects_to_tracks_below_only_while_it_lasts() {
+        let dir = tempfile::tempdir().unwrap();
+        let red = still(dir.path(), "red.png", [255, 0, 0], (16, 9));
+        let mut s = session();
+        let mut timeline = Timeline::default();
+        let adjust = || {
+            let mut c = json!({"id":"ajuste","media":"","track":"V2","start":1.0,"in":0,"out":2.0,"volume":1,"fadeIn":0,"fadeOut":0,"adjustment":true});
+            c["effects"] = json!([{"id":"effect.invert","instanceId":"um","enabled":true,"params":{}}]);
+            c
+        };
+        timeline.set(&mut s, input(vec![clip("base", &red, "V1", 0.0, 4.0), adjust()])).unwrap();
+        let reds = |px: &[u8]| px.chunks_exact(4).filter(|p| p[0] > 250 && p[1] < 5 && p[2] < 5).count();
+        let cyans = |px: &[u8]| px.chunks_exact(4).filter(|p| p[0] < 5 && p[1] > 250 && p[2] > 250).count();
+        let before = render(&s, 0.5);
+        let during = render(&s, 2.0);
+        let after = render(&s, 3.5);
+        assert!(reds(&before) > before.len() / 20, "antes da camada: vermelho");
+        assert!(cyans(&during) > during.len() / 20, "durante: o vermelho de baixo aparece invertido");
+        assert_eq!(reds(&during), 0);
+        assert_eq!(before, after, "depois da camada: igual a antes");
+        // Atualização parcial mantém o mesmo item de ajuste; sem efeito, a camada não muda nada.
+        let mut plain = adjust();
+        plain["effects"] = json!([]);
+        timeline.set(&mut s, input(vec![clip("base", &red, "V1", 0.0, 4.0), plain])).unwrap();
+        assert_eq!(render(&s, 2.0), before);
+        let adjustment_items = s.project.items.values().filter(|i| matches!(i.kind, filmcraft_project::ItemKind::AdjustmentLayer { .. })).count();
+        assert_eq!(adjustment_items, 1);
+        // Inválidos: em trilha de áudio, com arquivo ou com áudio.
+        for (field, value) in [("track", json!("A1")), ("media", json!("x.wav")), ("audioOnly", json!(true))] {
+            let mut bad = adjust();
+            bad[field] = value;
+            assert!(timeline.set(&mut s, input(vec![bad])).is_err(), "{field}");
+        }
+    }
+    #[test]
+    fn freeze_holds_one_frame_for_any_duration_without_sound() {
+        let mut s = session();
+        let mut timeline = Timeline::default();
+        // Referência: o arquivo andando normalmente, mostrando o segundo 0,5 no tempo 0,5.
+        timeline.set(&mut s, input(vec![clip("normal", &fixture(), "V1", 0.0, 1.5)])).unwrap();
+        let moving = (render(&s, 0.1), render(&s, 0.5), render(&s, 1.2));
+        assert_ne!(moving.0, moving.2, "o arquivo de teste muda com o tempo");
+        // Congelado no segundo 0,5, por 5 s (mais que o arquivo): mesma imagem do começo ao fim.
+        let mut frozen = clip("congelado", &fixture(), "V1", 0.0, 5.0);
+        frozen["freeze"] = json!(0.5);
+        timeline.set(&mut s, input(vec![frozen.clone()])).unwrap();
+        for t in [0.0, 1.2, 4.9] {
+            assert_eq!(render(&s, t), moving.1, "quadro do segundo 0,5 no tempo {t}");
+        }
+        assert_eq!(s.active_sequence().unwrap().audio_tracks.iter().map(|t| t.items.len()).sum::<usize>(), 0, "sem som");
+        // Inválidos: tempo fora do arquivo ou em trilha de áudio.
+        let mut late = frozen.clone();
+        late["freeze"] = json!(99.0);
+        assert!(timeline.set(&mut s, input(vec![late])).is_err());
+        let mut audio = frozen;
+        audio["track"] = json!("A1");
+        assert!(timeline.set(&mut s, input(vec![audio])).is_err());
     }
     #[test]
     fn video_audio_follows_source_in_and_gaps_are_silent() {

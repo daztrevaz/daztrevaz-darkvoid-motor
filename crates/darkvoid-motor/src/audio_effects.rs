@@ -97,7 +97,7 @@ pub fn items() -> Vec<Value> {
     items.push(json!({"id":"audio.duck","name":"Abaixar música durante a voz","folder":["Áudio","Trilhas"],"kind":"duck","phase":"4","processing":"cpu",
         "params":[
             {"id":"by","name":"Trilhas de voz","type":"choice","min":null,"max":null,"default":null,"animatable":false,
-                "choices":[{"id":"V1","name":"Vídeo 1"},{"id":"V2","name":"Vídeo 2"},{"id":"A1","name":"Áudio 1"},{"id":"A2","name":"Áudio 2"}]},
+                "choices":[{"id":"V1","name":"Vídeo 1"},{"id":"V2","name":"Vídeo 2"},{"id":"A1","name":"Áudio 1"},{"id":"A2","name":"Áudio 2"},{"id":"A3","name":"Áudio 3"},{"id":"A4","name":"Áudio 4"},{"id":"A5","name":"Áudio 5"},{"id":"A6","name":"Áudio 6"},{"id":"A7","name":"Áudio 7"},{"id":"A8","name":"Áudio 8"},{"id":"A9","name":"Áudio 9"},{"id":"A10","name":"Áudio 10"}]},
             {"id":"reduce","name":"Redução","type":"float","min":0,"max":40,"default":12,"unit":"dB","animatable":false},
             {"id":"sensitivity","name":"Sensibilidade","type":"float","min":0,"max":100,"default":50,"unit":"%","animatable":false},
             {"id":"fade","name":"Duração das rampas","type":"float","min":0,"max":3600,"default":0.8,"unit":"s","animatable":false}]}));
@@ -191,11 +191,12 @@ fn fade() -> f64 {
 }
 pub type Tracks = BTreeMap<String, TrackAudio>;
 fn index(name: &str) -> Option<usize> {
-    ["V1", "V2", "A1", "A2"].iter().position(|n| *n == name)
+    // Mesma ordem das trilhas de áudio do engine: som de V1, som de V2, A1 ... A10.
+    crate::timeline::TRACKS.iter().position(|n| *n == name)
 }
 pub fn validate_tracks(tracks: &Tracks) -> Result<()> {
     for (name, track) in tracks {
-        if !["A1", "A2"].contains(&name.as_str()) {
+        if !name.starts_with('A') || !crate::timeline::TRACKS.contains(&name.as_str()) {
             return Err(catalog::invalid(name, "tracks"));
         }
         if let Some(duck) = &track.duck {
