@@ -418,3 +418,7 @@ continua o mesmo e a tela só os usa quando `hello.version` for 0.9.0 ou maior.
 - **`media.probe`** devolve também, quando há áudio: `sampleRate`, `channels`, `bitDepth`
   (`number | null`), `sampleFormat` (`"pcm" | "float" | "compressed"`) e, em WAV com Broadcast WAV
   (`bext`) ou iXML, `timeReference`: o início gravado no arquivo, em segundos (amostras ÷ taxa).
+- **Camada de ajuste:** clipe com `adjustment: true`, `media: ""`, só em `V1`/`V2`, sem áudio
+  (`audioOnly`, `audioEffects` e `crossfadeIn` recusados) e `out` até 3600. `color`, `look`,
+  `effects` e `transform` valem para a imagem de todas as trilhas abaixo dela enquanto o clipe dura.
+  Na tela, fica na trilha Efeitos (V2) por cima do Vídeo (V1).

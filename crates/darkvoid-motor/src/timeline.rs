@@ -47,7 +47,13 @@ struct Clip {
     speed: f64,
     #[serde(default)]
     gain: f64,
+    /// Camada de ajuste (motor 0.9.0): sem arquivo; cor, look, efeitos e movimento valem para
+    /// tudo o que está nas trilhas de baixo durante o clipe.
+    #[serde(default)]
+    adjustment: bool,
 }
+/// Duração do item de camada de ajuste do projeto (o limite da linha do tempo).
+const ADJUSTMENT_SECONDS: f64 = 3600.0;
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct TransitionInput {
@@ -99,6 +105,8 @@ pub struct Timeline {
     media: HashMap<String, Media>,
     lut_cache: crate::color::LutCache,
     color_effects: HashMap<String, Vec<filmcraft_project::EffectInstance>>,
+    /// Item de camada de ajuste do projeto, criado quando o primeiro clipe de ajuste aparece.
+    adjustment: Option<ItemId>,
 }
 
 fn invalid(id: &str, reason: &str) -> Error {
@@ -163,6 +171,16 @@ impl Timeline {
             let c: Clip = serde_json::from_value(value).map_err(|_| invalid(&id, "campos ausentes ou com tipo inválido."))?;
             if c.id.trim().is_empty() || !ids.insert(c.id.clone()) {
                 return Err(invalid(&c.id, "id vazio ou repetido."));
+            }
+            if c.adjustment
+                && (!c.track.starts_with('V')
+                    || !c.media.is_empty()
+                    || c.audio_only
+                    || !c.audio_effects.is_empty()
+                    || c.crossfade_in.is_some()
+                    || c.out > ADJUSTMENT_SECONDS)
+            {
+                return Err(invalid(&c.id, "camada de ajuste só em V1/V2, sem arquivo, sem áudio e até 1 hora."));
             }
             let duration = (c.out - c.source_in) / c.speed;
             if ![c.start, c.source_in, c.out, c.volume, c.fade_in, c.fade_out, c.gain].iter().all(|n| n.is_finite())
@@ -250,7 +268,7 @@ impl Timeline {
         let mut media = if reset { HashMap::new() } else { self.media.clone() };
         let mut checked = HashSet::new();
         let mut refreshed = HashSet::new();
-        for c in &clips {
+        for c in clips.iter().filter(|c| !c.adjustment) {
             if checked.insert(c.media.clone()) {
                 if c.media.contains("://") || c.media.starts_with(r"\\") || c.media.starts_with("//") {
                     return Err(invalid(&c.id, "selecione um arquivo local."));
@@ -303,6 +321,12 @@ impl Timeline {
             work.execute("file.newSequence", json!({"name":"Linha do tempo","width":w,"height":h,"fps":input.fps,"video":2,"audio":2 + AUDIO_TRACKS}))
                 .map_err(engine_error)?;
         }
+        // A camada de ajuste usa um único item do projeto (refeito quando a sessão recomeça).
+        let mut adjustment = if reset { None } else { self.adjustment };
+        if adjustment.is_none() && clips.iter().any(|c| c.adjustment) {
+            let created = work.execute("file.newAdjustmentLayer", json!({"seconds": ADJUSTMENT_SECONDS})).map_err(engine_error)?;
+            adjustment = created["item"].as_u64().map(ItemId);
+        }
         let changed: HashSet<_> = clips
             .iter()
             .filter(|c| {
@@ -329,11 +353,12 @@ impl Timeline {
                     let video = c.track.starts_with('V');
                     let index = slot(&c.track);
                     let id = old.and_then(|(_, ids)| ids.first()).copied().unwrap_or_else(|| ClipId(ctx.alloc()));
-                    let mut item = track_item(c, media[&c.media].item, id);
+                    let source = if c.adjustment { adjustment.expect("item de ajuste criado acima") } else { media[&c.media].item };
+                    let mut item = track_item(c, source, id);
                     let track = if video { seq.video_tracks[index].id } else { seq.audio_tracks[index + 2].id };
                     item.enabled = video || (!c.muted && c.volume > 0.0);
                     clip_ids.push(id);
-                    if video && media[&c.media].info.has_audio() {
+                    if video && !c.adjustment && media[&c.media].info.has_audio() {
                         let audio_id = old.and_then(|(_, ids)| ids.get(1)).copied().unwrap_or_else(|| ClipId(ctx.alloc()));
                         let mut audio = item.clone();
                         audio.id = audio_id;
@@ -435,6 +460,7 @@ impl Timeline {
         self.clips = mapping;
         self.media = media;
         self.color_effects = color_effects;
+        self.adjustment = adjustment;
         Ok(reset)
     }
 }
@@ -802,6 +828,41 @@ mod tests {
         timeline.set(&mut s, input(vec![])).unwrap();
         assert_eq!(s.active_sequence().unwrap().duration(), Tick::ZERO);
         assert!(render(&s, 0.0).chunks_exact(4).all(|p| p[..3] == [0, 0, 0]));
+    }
+    #[test]
+    fn adjustment_layer_applies_effects_to_tracks_below_only_while_it_lasts() {
+        let dir = tempfile::tempdir().unwrap();
+        let red = still(dir.path(), "red.png", [255, 0, 0], (16, 9));
+        let mut s = session();
+        let mut timeline = Timeline::default();
+        let adjust = || {
+            let mut c = json!({"id":"ajuste","media":"","track":"V2","start":1.0,"in":0,"out":2.0,"volume":1,"fadeIn":0,"fadeOut":0,"adjustment":true});
+            c["effects"] = json!([{"id":"effect.invert","instanceId":"um","enabled":true,"params":{}}]);
+            c
+        };
+        timeline.set(&mut s, input(vec![clip("base", &red, "V1", 0.0, 4.0), adjust()])).unwrap();
+        let reds = |px: &[u8]| px.chunks_exact(4).filter(|p| p[0] > 250 && p[1] < 5 && p[2] < 5).count();
+        let cyans = |px: &[u8]| px.chunks_exact(4).filter(|p| p[0] < 5 && p[1] > 250 && p[2] > 250).count();
+        let before = render(&s, 0.5);
+        let during = render(&s, 2.0);
+        let after = render(&s, 3.5);
+        assert!(reds(&before) > before.len() / 20, "antes da camada: vermelho");
+        assert!(cyans(&during) > during.len() / 20, "durante: o vermelho de baixo aparece invertido");
+        assert_eq!(reds(&during), 0);
+        assert_eq!(before, after, "depois da camada: igual a antes");
+        // Atualização parcial mantém o mesmo item de ajuste; sem efeito, a camada não muda nada.
+        let mut plain = adjust();
+        plain["effects"] = json!([]);
+        timeline.set(&mut s, input(vec![clip("base", &red, "V1", 0.0, 4.0), plain])).unwrap();
+        assert_eq!(render(&s, 2.0), before);
+        let adjustment_items = s.project.items.values().filter(|i| matches!(i.kind, filmcraft_project::ItemKind::AdjustmentLayer { .. })).count();
+        assert_eq!(adjustment_items, 1);
+        // Inválidos: em trilha de áudio, com arquivo ou com áudio.
+        for (field, value) in [("track", json!("A1")), ("media", json!("x.wav")), ("audioOnly", json!(true))] {
+            let mut bad = adjust();
+            bad[field] = value;
+            assert!(timeline.set(&mut s, input(vec![bad])).is_err(), "{field}");
+        }
     }
     #[test]
     fn video_audio_follows_source_in_and_gaps_are_silent() {
