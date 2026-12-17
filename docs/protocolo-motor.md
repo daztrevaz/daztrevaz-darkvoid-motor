@@ -407,9 +407,14 @@ ou `false` preserva o comportamento anterior. `audio.peaks` também lê o áudio
 - Nada de rede além do download de modelos. Sem telemetria.
 - Tempos em segundos (`f64`) na fronteira; por dentro o motor usa os ticks exatos do FilmCraft.
 
-## Motor 0.9.0: terceira trilha de áudio
+## Motor 0.9.0: trilhas A3 a A10 e detalhes do áudio
 
-Aprovado por DTRZ em 17/12/2026. `A3` passa a valer em tudo o que aceitava `A1`/`A2` (clipes,
-`audioOnly`, `crossfadeIn`, `audioEffects`, `tracks` e `duck.by`). Nada mais muda; `hello.protocol`
-continua o mesmo, e a tela só envia `A3` quando `hello.version` for 0.9.0 ou maior. Na tela, as
-trilhas aparecem com nomes: Efeitos (V2), Vídeo (V1), Áudio (A2), Narração (A1), Efeitos Sonoros (A3).
+Aprovado por DTRZ em 17/12/2026. Nada muda para quem não usa os campos novos; `hello.protocol`
+continua o mesmo e a tela só os usa quando `hello.version` for 0.9.0 ou maior.
+
+- **Trilhas `A3` a `A10`:** valem em tudo o que aceitava `A1`/`A2` (clipes, `audioOnly`, `crossfadeIn`,
+  `audioEffects`, `tracks` e `duck.by`). Na tela: Efeitos (V2), Vídeo (V1), Áudio (A2), Narração (A1)
+  e o grupo Efeitos Sonoros (A3 a A10), usado pela importação de pacotes de sonorização.
+- **`media.probe`** devolve também, quando há áudio: `sampleRate`, `channels`, `bitDepth`
+  (`number | null`), `sampleFormat` (`"pcm" | "float" | "compressed"`) e, em WAV com Broadcast WAV
+  (`bext`) ou iXML, `timeReference`: o início gravado no arquivo, em segundos (amostras ÷ taxa).

@@ -68,8 +68,12 @@ struct Input {
 fn normal_speed() -> f64 {
     1.0
 }
-/// Posição da trilha no seu grupo: V1/A1 = 0, V2/A2 = 1, A3 = 2.
-/// Áudio do engine: 0 e 1 são o som dos vídeos de V1 e V2; A1, A2 e A3 ficam em 2, 3 e 4.
+/// Trilhas aceitas: V1 e V2 (imagem) e A1 a A10 (som). A3 a A10 formam o grupo de efeitos sonoros.
+pub const TRACKS: [&str; 12] = ["V1", "V2", "A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8", "A9", "A10"];
+/// Trilhas de áudio próprias (A1 a A10).
+pub const AUDIO_TRACKS: usize = 10;
+/// Posição da trilha no seu grupo: V1/A1 = 0, V2/A2 = 1, A3 = 2 ... A10 = 9.
+/// Áudio do engine: 0 e 1 são o som dos vídeos de V1 e V2; A1 a A10 ficam em 2 a 11.
 fn slot(track: &str) -> usize {
     track[1..].parse::<usize>().map_or(0, |n| n.saturating_sub(1))
 }
@@ -177,7 +181,7 @@ impl Timeline {
                 || c.fade_in > duration
                 || c.fade_out > duration
                 || Tick::from_seconds_f64(c.out) <= Tick::from_seconds_f64(c.source_in)
-                || !["V1", "V2", "A1", "A2", "A3"].contains(&c.track.as_str())
+                || !TRACKS.contains(&c.track.as_str())
             {
                 return Err(invalid(&c.id, "trilha, tempos, volume ou fades fora do intervalo."));
             }
@@ -296,7 +300,7 @@ impl Timeline {
         }
         if reset {
             let (w, h) = if input.format == "vertical" { (1080, 1920) } else { (1920, 1080) };
-            work.execute("file.newSequence", json!({"name":"Linha do tempo","width":w,"height":h,"fps":input.fps,"video":2,"audio":5}))
+            work.execute("file.newSequence", json!({"name":"Linha do tempo","width":w,"height":h,"fps":input.fps,"video":2,"audio":2 + AUDIO_TRACKS}))
                 .map_err(engine_error)?;
         }
         let changed: HashSet<_> = clips
@@ -583,6 +587,68 @@ mod tests {
         timeline.set(&mut s, params).unwrap();
         assert!(crate::mix::Snapshot::new(&s).unwrap().reader(44100)(33075, 100)[0].iter().all(|v| *v == 0.0));
     }
+    /// WAV de teste: formato (1 = PCM, 3 = float), bits, taxa e, se houver, TimeReference do `bext`.
+    fn wav(path: &std::path::Path, tag: u16, bits: u16, rate: u32, seconds: f64, time_reference: Option<u64>) {
+        let frames = (rate as f64 * seconds) as usize;
+        let block = 2 * (bits / 8);
+        let data = vec![0u8; frames * block as usize];
+        let mut chunks = Vec::new();
+        let mut fmt = Vec::new();
+        fmt.extend(tag.to_le_bytes());
+        fmt.extend(2u16.to_le_bytes());
+        fmt.extend(rate.to_le_bytes());
+        fmt.extend((rate * block as u32).to_le_bytes());
+        fmt.extend(block.to_le_bytes());
+        fmt.extend(bits.to_le_bytes());
+        chunks.push((*b"fmt ", fmt));
+        if let Some(tr) = time_reference {
+            let mut bext = vec![0u8; 602];
+            bext[338..346].copy_from_slice(&tr.to_le_bytes());
+            chunks.push((*b"bext", bext));
+        }
+        chunks.push((*b"data", data));
+        let mut body = b"WAVE".to_vec();
+        for (id, c) in chunks {
+            body.extend(id);
+            body.extend((c.len() as u32).to_le_bytes());
+            body.extend(&c);
+        }
+        let mut out = b"RIFF".to_vec();
+        out.extend((body.len() as u32).to_le_bytes());
+        out.extend(body);
+        std::fs::write(path, out).unwrap();
+    }
+    #[test]
+    fn probe_reports_wav_details_and_broadcast_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = session();
+        for (name, tag, bits, rate, format) in [
+            ("pcm16_44k.wav", 1, 16, 44100, "pcm"),
+            ("pcm24_48k.wav", 1, 24, 48000, "pcm"),
+            ("pcm32_48k.wav", 1, 32, 48000, "pcm"),
+            ("float32_44k.wav", 3, 32, 44100, "float"),
+        ] {
+            let path = dir.path().join(name);
+            wav(&path, tag, bits, rate, 1.5, None);
+            let p = path.to_str().unwrap();
+            let info = probe(&s, p).unwrap();
+            let mut result = json!({});
+            crate::motor::add_audio_details(&mut result, &info, p);
+            assert_eq!(result["sampleRate"], rate, "{name}");
+            assert_eq!(result["bitDepth"], bits, "{name}");
+            assert_eq!(result["channels"], 2, "{name}");
+            assert_eq!(result["sampleFormat"], format, "{name}");
+            assert!(result.get("timeReference").is_none(), "{name}: sem bext não há início gravado");
+            assert!((info.duration.seconds() - 1.5).abs() < 1e-6, "{name}: duração preservada");
+        }
+        // Broadcast WAV: 12,5 s em amostras de 48 kHz vira 12,5 s exatos.
+        let path = dir.path().join("bwf.wav");
+        wav(&path, 1, 24, 48000, 1.0, Some(600_000));
+        let p = path.to_str().unwrap();
+        let mut result = json!({});
+        crate::motor::add_audio_details(&mut result, &probe(&s, p).unwrap(), p);
+        assert_eq!(result["timeReference"], 12.5);
+    }
     #[test]
     fn third_audio_track_mixes_alongside_a1_and_a2() {
         let dir = tempfile::tempdir().unwrap();
@@ -596,11 +662,22 @@ mod tests {
         a3["volume"] = json!(0.6);
         timeline.set(&mut s, input(vec![a1.clone(), a3.clone()])).unwrap();
         let seq = s.active_sequence().unwrap();
-        assert_eq!(seq.audio_tracks.len(), 5);
+        assert_eq!(seq.audio_tracks.len(), 12);
         assert_eq!(seq.audio_tracks[4].items.len(), 1, "A3 fica na quinta trilha de áudio do engine");
         assert_eq!(seq.audio_tracks[2].items.len(), 1);
         let mixed = crate::mix::Snapshot::new(&s).unwrap().reader(48000)(24000, 1)[0][0] as f64;
         assert!((mixed - 0.25 * (0.2 + 0.6)).abs() < 0.00001, "A1 e A3 somados: {mixed}");
+        // A última faixa do grupo (A10) também mistura.
+        let mut a10 = a3.clone();
+        a10["id"] = json!("ultimo");
+        a10["track"] = json!("A10");
+        timeline.set(&mut s, input(vec![a1.clone(), a3.clone(), a10])).unwrap();
+        assert_eq!(s.active_sequence().unwrap().audio_tracks[11].items.len(), 1);
+        let mixed = crate::mix::Snapshot::new(&s).unwrap().reader(48000)(24000, 1)[0][0] as f64;
+        assert!((mixed - 0.25 * (0.2 + 0.6 + 0.6)).abs() < 0.00001, "A1, A3 e A10 somados: {mixed}");
+        let mut a11 = a3.clone();
+        a11["track"] = json!("A11");
+        assert!(timeline.set(&mut s, input(vec![a11])).is_err(), "A11 não existe");
         // Sobreposição na própria A3 continua recusada.
         let mut other = a3.clone();
         other["id"] = json!("outro");

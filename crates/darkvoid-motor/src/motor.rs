@@ -219,7 +219,9 @@ impl Motor {
             "media.probe" => {
                 let p: Path = field(params)?;
                 let info = self.probe(&p.path)?;
-                Ok(probe_result(&info))
+                let mut result = probe_result(&info);
+                add_audio_details(&mut result, &info, &p.path);
+                Ok(result)
             }
             "session.open" => self.open(field(params)?),
             "timeline.set" => self.set_timeline(params),
@@ -417,6 +419,35 @@ struct Open {
 struct Seek {
     seconds: f64,
 }
+/// Detalhes do áudio para a importação de pacotes de sonorização (motor 0.9.0): taxa, bits,
+/// canais, formato e, em WAV, o início gravado no arquivo (Broadcast WAV `bext` ou iXML), em segundos.
+pub(crate) fn add_audio_details(result: &mut Value, info: &MediaInfo, path: &str) {
+    let Some(audio) = info.audio() else { return };
+    result["sampleRate"] = json!(audio.sample_rate);
+    result["channels"] = json!(audio.channels);
+    result["bitDepth"] = json!(audio.bits_per_sample);
+    result["sampleFormat"] = json!(if audio.codec.contains("float") {
+        "float"
+    } else if audio.codec == "PCM" {
+        "pcm"
+    } else {
+        "compressed"
+    });
+    if let Some(seconds) = wav_time_reference(path, audio.sample_rate) {
+        result["timeReference"] = json!(seconds);
+    }
+}
+
+fn wav_time_reference(path: &str, rate: u32) -> Option<f64> {
+    let file = std::path::Path::new(path);
+    if !file.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")) || rate == 0 {
+        return None;
+    }
+    let reader: filmcraft_media::SharedReader = Arc::new(filmcraft_media::reader::FileReader::open(file).ok()?);
+    let wav = filmcraft_media::wav::WavSource::open(path, reader).ok()?;
+    wav.time_reference().map(|samples| samples as f64 / rate as f64)
+}
+
 fn probe_result(info: &MediaInfo) -> Value {
     let image = info.kind == filmcraft_media::MediaKind::Still;
     let kind = if image {
