@@ -145,7 +145,7 @@ Arquivo que não é nenhum dos três: erro `unsupported_media`.
 type Clip = {
   id: string;                  // estável entre envios (a tela gera)
   media: string;               // caminho do arquivo
-  track: "V1" | "V2" | "A1" | "A2";
+  track: "V1" | "V2" | "A1" | "A2" | "A3";   // A3 a partir do motor 0.9.0
   start: number;               // onde começa na linha do tempo (s)
   in: number;                  // trecho do arquivo usado: de `in` ...
   out: number;                 // ... até `out` (s); imagem: in = 0 e out = duração desejada
@@ -159,7 +159,7 @@ type Clip = {
   pelos `id` e muda só o que mudou). Mantém `preview.config` e a posição da agulha (limitada à nova
   duração) e redesenha o quadro atual. Meta: resposta em menos de 50 ms com 300 clipes.
 - Trocar `format` ou `fps` refaz a sessão (como `session.open` com outro formato).
-- `V1` e `V2` recebem vídeos e imagens; `A1` e `A2`, só áudios. O som de um vídeo vai junto com o
+- `V1` e `V2` recebem vídeos e imagens; `A1`, `A2` e `A3` (motor 0.9.0 ou maior), só áudios. O som de um vídeo vai junto com o
   clipe de vídeo. `V2` é desenhada por cima de `V1`. Cada mídia é encaixada no quadro (sem cortar,
   fundo preto), como em `session.open`.
 - Onde não há clipe: preto e silêncio. `duration` = fim do último clipe.
@@ -319,7 +319,7 @@ da M4.1 se o engine pedir outra forma (sem mudar sozinho).
 ```ts
 type Clip = ClipV3 & {
   gain?: number;                     // dB, -24 a +24, antes do volume (normalizar usa este campo)
-  audioEffects?: ClipEffect[];       // ids "audio.*"; ordem = ordem de processamento; trilhas A1/A2 e clipes de vídeo com som
+  audioEffects?: ClipEffect[];       // ids "audio.*"; ordem = ordem de processamento; trilhas A1/A2/A3 e clipes de vídeo com som
   crossfadeIn?: number;              // s, cruzamento de potência constante com o clipe anterior encostado na mesma trilha de áudio
   title?: Title;                     // clipe de título (V1/V2); `media` = "title:<id estável>"; `in` = 0, `out` = duração
 };
@@ -345,12 +345,12 @@ type TitleLayer = {
 
 ### Trilhas (ducking)
 
-`timeline.set` aceita `tracks?: Partial<Record<"A1" | "A2", TrackAudio>>`:
+`timeline.set` aceita `tracks?: Partial<Record<"A1" | "A2" | "A3", TrackAudio>>`:
 
 ```ts
 type TrackAudio = {
   duck?: {
-    by: ("V1" | "V2" | "A1" | "A2")[];   // trilhas com voz que fazem esta abaixar
+    by: ("V1" | "V2" | "A1" | "A2" | "A3")[];   // trilhas com voz que fazem esta abaixar
     reduce: number;                       // dB, 0 a 40 (padrão 12)
     sensitivity: number;                  // 0 a 100 (padrão 50)
     fade: number;                         // s, subida e descida (padrão 0,8)
@@ -380,7 +380,7 @@ Evento `meter` durante a reprodução, até 10 por segundo: `{momentary, shortTe
 
 Campo novo do Clip:
 ```ts
-audioOnly?: boolean   // true: `media` é um vídeo e só o áudio dele entra; só em A1/A2
+audioOnly?: boolean   // true: `media` é um vídeo e só o áudio dele entra; só em A1/A2/A3
 ```
 
 - audioOnly: true exige `media` de vídeo com hasAudio: true (de media.probe). Imagem, áudio puro
@@ -406,3 +406,10 @@ ou `false` preserva o comportamento anterior. `audio.peaks` também lê o áudio
   Origem: Hugging Face (repositórios da OpenAI), conferido por SHA-256, como no FilmCraft.
 - Nada de rede além do download de modelos. Sem telemetria.
 - Tempos em segundos (`f64`) na fronteira; por dentro o motor usa os ticks exatos do FilmCraft.
+
+## Motor 0.9.0: terceira trilha de áudio
+
+Aprovado por DTRZ em 17/12/2026. `A3` passa a valer em tudo o que aceitava `A1`/`A2` (clipes,
+`audioOnly`, `crossfadeIn`, `audioEffects`, `tracks` e `duck.by`). Nada mais muda; `hello.protocol`
+continua o mesmo, e a tela só envia `A3` quando `hello.version` for 0.9.0 ou maior. Na tela, as
+trilhas aparecem com nomes: Efeitos (V2), Vídeo (V1), Áudio (A2), Narração (A1), Efeitos Sonoros (A3).

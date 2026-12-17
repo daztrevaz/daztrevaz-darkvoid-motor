@@ -68,6 +68,11 @@ struct Input {
 fn normal_speed() -> f64 {
     1.0
 }
+/// Posição da trilha no seu grupo: V1/A1 = 0, V2/A2 = 1, A3 = 2.
+/// Áudio do engine: 0 e 1 são o som dos vídeos de V1 e V2; A1, A2 e A3 ficam em 2, 3 e 4.
+fn slot(track: &str) -> usize {
+    track[1..].parse::<usize>().map_or(0, |n| n.saturating_sub(1))
+}
 fn duration(c: &Clip) -> Tick {
     Tick(((Tick::from_seconds_f64(c.out) - Tick::from_seconds_f64(c.source_in)).0 as f64 / c.speed).round() as i64)
 }
@@ -172,7 +177,7 @@ impl Timeline {
                 || c.fade_in > duration
                 || c.fade_out > duration
                 || Tick::from_seconds_f64(c.out) <= Tick::from_seconds_f64(c.source_in)
-                || !["V1", "V2", "A1", "A2"].contains(&c.track.as_str())
+                || !["V1", "V2", "A1", "A2", "A3"].contains(&c.track.as_str())
             {
                 return Err(invalid(&c.id, "trilha, tempos, volume ou fades fora do intervalo."));
             }
@@ -291,7 +296,7 @@ impl Timeline {
         }
         if reset {
             let (w, h) = if input.format == "vertical" { (1080, 1920) } else { (1920, 1080) };
-            work.execute("file.newSequence", json!({"name":"Linha do tempo","width":w,"height":h,"fps":input.fps,"video":2,"audio":4}))
+            work.execute("file.newSequence", json!({"name":"Linha do tempo","width":w,"height":h,"fps":input.fps,"video":2,"audio":5}))
                 .map_err(engine_error)?;
         }
         let changed: HashSet<_> = clips
@@ -318,7 +323,7 @@ impl Timeline {
                     let old = if reset { None } else { self.clips.get(&c.id) };
                     let mut clip_ids = Vec::new();
                     let video = c.track.starts_with('V');
-                    let index = usize::from(c.track.ends_with('2'));
+                    let index = slot(&c.track);
                     let id = old.and_then(|(_, ids)| ids.first()).copied().unwrap_or_else(|| ClipId(ctx.alloc()));
                     let mut item = track_item(c, media[&c.media].item, id);
                     let track = if video { seq.video_tracks[index].id } else { seq.audio_tracks[index + 2].id };
@@ -351,7 +356,7 @@ impl Timeline {
                 for pair in clips.windows(2) {
                     let (previous, c) = (&pair[0], &pair[1]);
                     if let Some(seconds) = c.crossfade_in {
-                        let index = usize::from(c.track.ends_with('2')) + 2;
+                        let index = slot(&c.track) + 2;
                         let duration = Tick::from_seconds_f64(seconds);
                         seq.audio_tracks[index].transitions.push(Transition {
                             id: TransitionId(ctx.alloc()),
@@ -365,7 +370,7 @@ impl Timeline {
                         });
                     }
                     let Some(input) = &c.transition_in else { continue };
-                    let index = usize::from(c.track.ends_with('2'));
+                    let index = slot(&c.track);
                     let from = &mapping[&previous.id].1;
                     let to = &mapping[&c.id].1;
                     let duration = Tick::from_seconds_f64(input.duration);
@@ -577,6 +582,30 @@ mod tests {
         }
         timeline.set(&mut s, params).unwrap();
         assert!(crate::mix::Snapshot::new(&s).unwrap().reader(44100)(33075, 100)[0].iter().all(|v| *v == 0.0));
+    }
+    #[test]
+    fn third_audio_track_mixes_alongside_a1_and_a2() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("constant.wav");
+        constant_audio(&media);
+        let mut s = session();
+        let mut timeline = Timeline::default();
+        let mut a1 = clip("narracao", &media, "A1", 0.0, 1.0);
+        a1["volume"] = json!(0.2);
+        let mut a3 = clip("efeito", &media, "A3", 0.0, 1.0);
+        a3["volume"] = json!(0.6);
+        timeline.set(&mut s, input(vec![a1.clone(), a3.clone()])).unwrap();
+        let seq = s.active_sequence().unwrap();
+        assert_eq!(seq.audio_tracks.len(), 5);
+        assert_eq!(seq.audio_tracks[4].items.len(), 1, "A3 fica na quinta trilha de áudio do engine");
+        assert_eq!(seq.audio_tracks[2].items.len(), 1);
+        let mixed = crate::mix::Snapshot::new(&s).unwrap().reader(48000)(24000, 1)[0][0] as f64;
+        assert!((mixed - 0.25 * (0.2 + 0.6)).abs() < 0.00001, "A1 e A3 somados: {mixed}");
+        // Sobreposição na própria A3 continua recusada.
+        let mut other = a3.clone();
+        other["id"] = json!("outro");
+        other["start"] = json!(0.5);
+        assert!(timeline.set(&mut s, input(vec![a1, a3, other])).is_err());
     }
     #[test]
     fn cuts_declick_and_overlapping_fades_are_sample_accurate() {
