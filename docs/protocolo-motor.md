@@ -422,3 +422,6 @@ continua o mesmo e a tela só os usa quando `hello.version` for 0.9.0 ou maior.
   (`audioOnly`, `audioEffects` e `crossfadeIn` recusados) e `out` até 3600. `color`, `look`,
   `effects` e `transform` valem para a imagem de todas as trilhas abaixo dela enquanto o clipe dura.
   Na tela, fica na trilha Efeitos (V2) por cima do Vídeo (V1).
+- **Quadro congelado:** `freeze: number` (segundos do arquivo, de 0 até antes do fim) em clipe de
+  vídeo em `V1`/`V2`. O clipe mostra só esse quadro do começo ao fim e fica sem som; `in`/`out` dão
+  só a duração (como em imagem) e podem passar do fim do arquivo, até 3600.

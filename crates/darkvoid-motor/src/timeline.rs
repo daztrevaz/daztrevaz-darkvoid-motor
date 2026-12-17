@@ -51,6 +51,10 @@ struct Clip {
     /// tudo o que está nas trilhas de baixo durante o clipe.
     #[serde(default)]
     adjustment: bool,
+    /// Quadro congelado (motor 0.9.0): segundo do arquivo mostrado durante todo o clipe, sem som.
+    /// O clipe usa `in`/`out` só para a duração (como imagem).
+    #[serde(default)]
+    freeze: Option<f64>,
 }
 /// Duração do item de camada de ajuste do projeto (o limite da linha do tempo).
 const ADJUSTMENT_SECONDS: f64 = 3600.0;
@@ -182,6 +186,11 @@ impl Timeline {
             {
                 return Err(invalid(&c.id, "camada de ajuste só em V1/V2, sem arquivo, sem áudio e até 1 hora."));
             }
+            if let Some(f) = c.freeze
+                && (!c.track.starts_with('V') || c.adjustment || c.audio_only || !f.is_finite() || f < 0.0 || c.out > ADJUSTMENT_SECONDS)
+            {
+                return Err(invalid(&c.id, "quadro congelado só em V1/V2, com um tempo válido do arquivo."));
+            }
             let duration = (c.out - c.source_in) / c.speed;
             if ![c.start, c.source_in, c.out, c.volume, c.fade_in, c.fade_out, c.gain].iter().all(|n| n.is_finite())
                 || !(-24.0..=24.0).contains(&c.gain)
@@ -300,7 +309,8 @@ impl Timeline {
             }
             if (!c.audio_only && c.track.starts_with('V') != info.has_video())
                 || (image && c.source_in != 0.0)
-                || (!image && Tick::from_seconds_f64(c.out) > info.duration)
+                || (!image && c.freeze.is_none() && Tick::from_seconds_f64(c.out) > info.duration)
+                || c.freeze.is_some_and(|f| !info.has_video() || Tick::from_seconds_f64(f) >= info.duration)
             {
                 return Err(invalid(&c.id, "tipo incompatível com a trilha ou trecho além da duração da mídia."));
             }
@@ -358,7 +368,11 @@ impl Timeline {
                     let track = if video { seq.video_tracks[index].id } else { seq.audio_tracks[index + 2].id };
                     item.enabled = video || (!c.muted && c.volume > 0.0);
                     clip_ids.push(id);
-                    if video && !c.adjustment && media[&c.media].info.has_audio() {
+                    if c.freeze.is_some() {
+                        item.frame_hold = c.freeze.map(Tick::from_seconds_f64);
+                    }
+                    // O quadro congelado não tem som.
+                    if video && !c.adjustment && c.freeze.is_none() && media[&c.media].info.has_audio() {
                         let audio_id = old.and_then(|(_, ids)| ids.get(1)).copied().unwrap_or_else(|| ClipId(ctx.alloc()));
                         let mut audio = item.clone();
                         audio.id = audio_id;
@@ -863,6 +877,30 @@ mod tests {
             bad[field] = value;
             assert!(timeline.set(&mut s, input(vec![bad])).is_err(), "{field}");
         }
+    }
+    #[test]
+    fn freeze_holds_one_frame_for_any_duration_without_sound() {
+        let mut s = session();
+        let mut timeline = Timeline::default();
+        // Referência: o arquivo andando normalmente, mostrando o segundo 0,5 no tempo 0,5.
+        timeline.set(&mut s, input(vec![clip("normal", &fixture(), "V1", 0.0, 1.5)])).unwrap();
+        let moving = (render(&s, 0.1), render(&s, 0.5), render(&s, 1.2));
+        assert_ne!(moving.0, moving.2, "o arquivo de teste muda com o tempo");
+        // Congelado no segundo 0,5, por 5 s (mais que o arquivo): mesma imagem do começo ao fim.
+        let mut frozen = clip("congelado", &fixture(), "V1", 0.0, 5.0);
+        frozen["freeze"] = json!(0.5);
+        timeline.set(&mut s, input(vec![frozen.clone()])).unwrap();
+        for t in [0.0, 1.2, 4.9] {
+            assert_eq!(render(&s, t), moving.1, "quadro do segundo 0,5 no tempo {t}");
+        }
+        assert_eq!(s.active_sequence().unwrap().audio_tracks.iter().map(|t| t.items.len()).sum::<usize>(), 0, "sem som");
+        // Inválidos: tempo fora do arquivo ou em trilha de áudio.
+        let mut late = frozen.clone();
+        late["freeze"] = json!(99.0);
+        assert!(timeline.set(&mut s, input(vec![late])).is_err());
+        let mut audio = frozen;
+        audio["track"] = json!("A1");
+        assert!(timeline.set(&mut s, input(vec![audio])).is_err());
     }
     #[test]
     fn video_audio_follows_source_in_and_gaps_are_silent() {
