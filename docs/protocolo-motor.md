@@ -425,3 +425,13 @@ continua o mesmo e a tela só os usa quando `hello.version` for 0.9.0 ou maior.
 - **Quadro congelado:** `freeze: number` (segundos do arquivo, de 0 até antes do fim) em clipe de
   vídeo em `V1`/`V2`. O clipe mostra só esse quadro do começo ao fim e fica sem som; `in`/`out` dão
   só a duração (como em imagem) e podem passar do fim do arquivo, até 3600.
+
+## Extensão de sequência (motor 0.10.0, protocolo 5)
+
+Quando `hello.sequenceSettings` for verdadeiro, `timeline.set` aceita `resolution` opcional.
+Os identificadores 720, 1080 (padrão), 2048, 1440 e 2160 representam respectivamente
+1280×720, 1920×1080, 2048×1080 (DCI 2K), 2560×1440 e 3840×2160. A orientação vertical
+inverte as dimensões. A taxa `fps` continua em quadros por segundo (padrão 30).
+O modelo de exportação `sequence` herda tamanho e taxa da sequência. Os modelos
+anteriores preservam o tamanho próprio e usam a taxa da sequência.
+`transport.seek` pausa a reprodução e mantém a agulha na posição solicitada.

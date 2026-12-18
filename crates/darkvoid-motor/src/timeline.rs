@@ -70,6 +70,8 @@ struct TransitionInput {
 struct Input {
     #[serde(default)]
     tracks: crate::audio_effects::Tracks,
+    #[serde(default = "default_size")]
+    resolution: u32,
     format: String,
     #[serde(default = "default_fps")]
     fps: f64,
@@ -90,6 +92,9 @@ fn slot(track: &str) -> usize {
 fn duration(c: &Clip) -> Tick {
     Tick(((Tick::from_seconds_f64(c.out) - Tick::from_seconds_f64(c.source_in)).0 as f64 / c.speed).round() as i64)
 }
+fn default_size() -> u32 {
+    1080
+}
 fn default_fps() -> f64 {
     30.0
 }
@@ -105,6 +110,7 @@ pub struct Timeline {
     tracks: crate::audio_effects::Tracks,
     format: String,
     fps: f64,
+    resolution: u32,
     clips: HashMap<String, (Clip, Vec<ClipId>)>,
     media: HashMap<String, Media>,
     lut_cache: crate::color::LutCache,
@@ -245,7 +251,18 @@ impl Timeline {
                 crate::catalog::transition(&tr.id, &tr.params, &c.id)?;
             }
         }
-        let reset = self.format != input.format || self.fps != input.fps || session.active_sequence().is_none();
+        let (mut w, mut h) = match input.resolution {
+            720 => (1280, 720),
+            1080 => (1920, 1080),
+            2048 => (2048, 1080),
+            1440 => (2560, 1440),
+            2160 => (3840, 2160),
+            _ => return Err(invalid("linha do tempo", "resolução não suportada.")),
+        };
+        if input.format == "vertical" {
+            std::mem::swap(&mut w, &mut h);
+        }
+        let reset = self.resolution != input.resolution || self.format != input.format || self.fps != input.fps || session.active_sequence().is_none();
         let mut color_effects = HashMap::new();
         let mut visual_effects = HashMap::new();
         let mut audio_effects = HashMap::new();
@@ -327,7 +344,6 @@ impl Timeline {
             }
         }
         if reset {
-            let (w, h) = if input.format == "vertical" { (1080, 1920) } else { (1920, 1080) };
             work.execute("file.newSequence", json!({"name":"Linha do tempo","width":w,"height":h,"fps":input.fps,"video":2,"audio":2 + AUDIO_TRACKS}))
                 .map_err(engine_error)?;
         }
@@ -471,6 +487,7 @@ impl Timeline {
         self.format = input.format;
         self.tracks = input.tracks;
         self.fps = input.fps;
+        self.resolution = input.resolution;
         self.clips = mapping;
         self.media = media;
         self.color_effects = color_effects;
@@ -943,6 +960,16 @@ mod tests {
         timeline.set(&mut s, input(vec![b])).unwrap();
         assert_eq!(s.active_sequence().unwrap().video_tracks[0].items.len(), 1);
         let mut params = input(vec![a]);
+        for (resolution, width, height) in [(720, 1280, 720), (2048, 2048, 1080), (1440, 2560, 1440), (2160, 3840, 2160)] {
+            params["resolution"] = json!(resolution);
+            assert!(timeline.set(&mut s, params.clone()).unwrap());
+            let settings = &s.active_sequence().unwrap().settings;
+            assert_eq!((settings.width, settings.height), (width, height));
+            assert!(!timeline.set(&mut s, params.clone()).unwrap());
+        }
+        params["resolution"] = json!(999);
+        assert!(timeline.set(&mut s, params.clone()).is_err());
+        params["resolution"] = json!(1080);
         params["fps"] = json!(25);
         assert!(timeline.set(&mut s, params).unwrap());
         assert_eq!(s.active_sequence().unwrap().settings.frame_rate.as_f64(), 25.0);
