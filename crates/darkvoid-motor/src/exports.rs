@@ -24,6 +24,8 @@ use tokio::sync::broadcast;
 
 #[derive(Clone, Copy, Deserialize)]
 pub enum Preset {
+    #[serde(rename = "sequence")]
+    Sequence,
     #[serde(rename = "shorts_1080x1920")]
     Shorts,
     #[serde(rename = "youtube_1080p")]
@@ -35,7 +37,7 @@ impl Preset {
     fn settings(self) -> ExportSettings {
         let name = match self {
             Self::Shorts => "YouTube Shorts 1080×1920",
-            Self::Youtube1080 => "YouTube 1080p Full HD",
+            Self::Sequence | Self::Youtube1080 => "YouTube 1080p Full HD",
             Self::Youtube2160 => "YouTube 2160p 4K Ultra HD",
         };
         filmcraft_export::presets::find_builtin(name).map(|preset| preset.settings).unwrap_or_default()
@@ -104,6 +106,16 @@ impl Exports {
     }
     pub fn start(&mut self, session: &Session, params: Start) -> Result<Value> {
         let mut settings = params.preset.settings();
+        // Todas as saídas seguem a cadência da sequência. Somente o modelo
+        // Sequência também herda o tamanho e a orientação.
+        if matches!(params.preset, Preset::Sequence) {
+            let seq = session.active_sequence().ok_or_else(|| error("no_session", "Abra um vídeo antes de exportar."))?;
+            if seq.settings.width.max(seq.settings.height) >= 2560 {
+                settings = Preset::Youtube2160.settings();
+            }
+            settings.frame_size = None;
+        }
+        settings.frame_rate = None;
         if let Some(loudness) = &params.loudness {
             loudness.apply(&mut settings)?;
         }
