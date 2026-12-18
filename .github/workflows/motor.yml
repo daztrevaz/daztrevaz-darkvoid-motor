@@ -5,7 +5,7 @@ name: Motor (Windows)
 
 on:
   push:
-    branches: [main]
+    branches: [main, "release/motor-0.10.0"]
     tags: ["motor-v*"]
   pull_request:
   workflow_dispatch:
@@ -60,6 +60,7 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/release/darkvoid-motor.exe dist/darkvoid-motor-x86_64-pc-windows-msvc.exe
           $hash = (Get-FileHash dist/darkvoid-motor-x86_64-pc-windows-msvc.exe -Algorithm SHA256).Hash.ToLower()
+          Write-Host "Motor SHA256 $hash"
           "$hash  darkvoid-motor-x86_64-pc-windows-msvc.exe" | Out-File -Encoding ascii dist/darkvoid-motor-x86_64-pc-windows-msvc.exe.sha256
           & dist/darkvoid-motor-x86_64-pc-windows-msvc.exe --version
 
@@ -70,10 +71,10 @@ jobs:
           retention-days: 7
 
       - name: Publicar release
-        if: startsWith(github.ref, 'refs/tags/motor-v') || inputs.versao != ''
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/release/motor-0.10.0') || startsWith(github.ref, 'refs/tags/motor-v') || inputs.versao != ''
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.versao != '' && format('motor-v{0}', inputs.versao) || github.ref_name }}
+          tag_name: ${{ github.ref == 'refs/heads/release/motor-0.10.0' && 'motor-v0.10.0' || inputs.versao != '' && format('motor-v{0}', inputs.versao) || github.ref_name }}
           target_commitish: ${{ github.sha }}
           files: dist/*
           generate_release_notes: true
